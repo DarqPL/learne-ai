@@ -568,20 +568,20 @@ def test_generate_rejects_invalid_candidate_payload(client):
 
 
 def test_generate_course_recommendations_rejects_invalid_payload(client):
-    response = client.post(
-        "/course-recommendations/generate",
-        json={"candidateCourses": [], "constraints": {"allowedCourseIds": [10]}},
-    )
+    payload = _course_recommendation_payload()
+    payload["candidateCourses"] = []
+
+    response = client.post("/course-recommendations/generate", json=payload)
 
     assert response.status_code == 400
     assert "candidateCourses" in response.get_json()["error"]
 
 
 def test_generate_course_recommendations_rejects_non_numeric_allowed_ids(client):
-    response = client.post(
-        "/course-recommendations/generate",
-        json={"candidateCourses": [{"courseId": 10}], "constraints": {"allowedCourseIds": ["10"]}},
-    )
+    payload = _course_recommendation_payload()
+    payload["constraints"]["allowedCourseIds"] = ["10"]
+
+    response = client.post("/course-recommendations/generate", json=payload)
 
     assert response.status_code == 400
     assert "constraints.allowedCourseIds" in response.get_json()["error"]
@@ -603,7 +603,7 @@ def test_generate_rejects_invalid_allowed_lesson_id_before_prompt(client, monkey
     assert "constraints.allowedLessonIds" in response.get_json()["error"]
 
 
-@pytest.mark.parametrize("invalid_id", [{"id": 1}, -1, 0, True, 1.5, [1]])
+@pytest.mark.parametrize("invalid_id", [{"id": 1}, -1, 0, True, "1", 1.5, [1]])
 def test_generate_course_recommendations_rejects_invalid_allowed_course_id_before_prompt(
     client, monkeypatch, invalid_id
 ):
@@ -612,10 +612,10 @@ def test_generate_course_recommendations_rejects_invalid_allowed_course_id_befor
 
     monkeypatch.setattr("app.build_course_recommendation_prompt", fail_prompt)
 
-    response = client.post(
-        "/course-recommendations/generate",
-        json={"candidateCourses": [{"courseId": 1}], "constraints": {"allowedCourseIds": [invalid_id]}},
-    )
+    payload = _course_recommendation_payload()
+    payload["constraints"]["allowedCourseIds"] = [invalid_id]
+
+    response = client.post("/course-recommendations/generate", json=payload)
 
     assert response.status_code == 400
     assert "constraints.allowedCourseIds" in response.get_json()["error"]
@@ -645,34 +645,24 @@ def test_generate_course_recommendations_rejects_too_many_candidate_courses_befo
 
     monkeypatch.setattr("app.build_course_recommendation_prompt", fail_prompt)
 
-    response = client.post(
-        "/course-recommendations/generate",
-        json={
-            "candidateCourses": [{"courseId": course_id} for course_id in range(1, 102)],
-            "constraints": {"allowedCourseIds": [1]},
-        },
-    )
+    payload = _course_recommendation_payload()
+    payload["candidateCourses"] = [_course_candidate(course_id) for course_id in range(1, 102)]
+    payload["constraints"] = {"maxItems": 3, "allowedCourseIds": [1]}
+
+    response = client.post("/course-recommendations/generate", json=payload)
 
     assert response.status_code == 400
     assert "candidateCourses" in response.get_json()["error"]
 
 
 @pytest.mark.parametrize(
-    ("endpoint", "payload", "expected_error"),
+    ("endpoint", "expected_error"),
     [
-        (
-            "/learning-path/generate",
-            {"candidateLessons": [{"id": 1}], "constraints": {"allowedLessonIds": list(range(1, 102))}},
-            "constraints.allowedLessonIds",
-        ),
-        (
-            "/course-recommendations/generate",
-            {"candidateCourses": [{"courseId": 1}], "constraints": {"allowedCourseIds": list(range(1, 102))}},
-            "constraints.allowedCourseIds",
-        ),
+        ("/learning-path/generate", "constraints.allowedLessonIds"),
+        ("/course-recommendations/generate", "constraints.allowedCourseIds"),
     ],
 )
-def test_generate_rejects_too_many_allowed_ids_before_prompt(client, monkeypatch, endpoint, payload, expected_error):
+def test_generate_rejects_too_many_allowed_ids_before_prompt(client, monkeypatch, endpoint, expected_error):
     monkeypatch.setattr(
         "app.build_learning_path_prompt",
         lambda _payload: (_ for _ in ()).throw(AssertionError("prompt should not be built")),
@@ -681,6 +671,12 @@ def test_generate_rejects_too_many_allowed_ids_before_prompt(client, monkeypatch
         "app.build_course_recommendation_prompt",
         lambda _payload: (_ for _ in ()).throw(AssertionError("prompt should not be built")),
     )
+
+    if endpoint == "/learning-path/generate":
+        payload = {"candidateLessons": [{"id": 1}], "constraints": {"allowedLessonIds": list(range(1, 102))}}
+    else:
+        payload = _course_recommendation_payload()
+        payload["constraints"] = {"maxItems": 3, "allowedCourseIds": list(range(1, 102))}
 
     response = client.post(endpoint, json=payload)
 
@@ -805,10 +801,7 @@ def test_generate_course_recommendations_filters_invalid_and_duplicate_courses(c
 
     response = client.post(
         "/course-recommendations/generate",
-        json={
-            "candidateCourses": [{"courseId": 10, "title": "Grammar"}, {"courseId": 11, "title": "Vocabulary"}],
-            "constraints": {"allowedCourseIds": [10, 11]},
-        },
+        json=_course_recommendation_payload(),
     )
 
     assert response.status_code == 200
@@ -830,10 +823,7 @@ def test_generate_course_recommendations_returns_bad_gateway_for_malformed_recom
 
     response = client.post(
         "/course-recommendations/generate",
-        json={
-            "candidateCourses": [{"courseId": 10, "title": "Grammar"}],
-            "constraints": {"allowedCourseIds": [10]},
-        },
+        json=_course_recommendation_payload(),
     )
 
     assert response.status_code == 502
@@ -1517,3 +1507,347 @@ def test_ai_tutor_rejects_invalid_recent_message_shape(client):
 
     assert response.status_code == 400
     assert "recentMessages" in response.get_json()["error"]
+
+
+def _skill_cells(skill, levels=("A1", "A2", "B1", "B2", "C1", "C2")):
+    return [
+        {
+            "skill": skill,
+            "cefrLevel": level,
+            "correctCount": 3,
+            "totalCount": 3,
+            "passed": True,
+            "answeredCount": 3,
+        }
+        for level in levels
+    ]
+
+
+def _course_candidate(course_id, name="Grammar Foundations", skill="GRAMMAR", level="A1"):
+    return {
+        "courseId": course_id,
+        "title": name,
+        "name": name,
+        "type": "GRAMMAR",
+        "level": level,
+        "description": "Build grammar foundations with guided practice.",
+        "teacherName": "Teacher Linh",
+        "enrolled": False,
+        "skills": [skill],
+        "skillLevels": [{"skill": skill, "cefrLevel": level}],
+        "topics": ["Present simple"],
+        "knowledgePoints": ["present simple"],
+    }
+
+
+def _course_recommendation_payload():
+    return {
+        "student": {"correlationId": "6f1c0d1e-2a3b-4c5d-8e9f-0a1b2c3d4e5f", "level": "B1"},
+        "assessmentSummary": {
+            "assessmentId": 3,
+            "level": "B1",
+            "scorePercent": 72,
+            "completedAt": "2026-12-01T10:15:30Z",
+            "totalCorrect": 52,
+            "totalItems": 72,
+        },
+        "skillStats": [
+            {
+                "skill": "GRAMMAR",
+                "scorePercent": 50,
+                "attempts": 18,
+                "weakKnowledgePoints": ["present simple"],
+                "correctCount": 9,
+                "totalCount": 18,
+            }
+        ],
+        "learningHistory": {
+            "recentCourseIds": [],
+            "recentLessonTitles": [],
+            "weaknesses": [],
+            "recentCourses": [],
+        },
+        "candidateCourses": [
+            _course_candidate(10, "Grammar Foundations", "GRAMMAR", "A1"),
+            _course_candidate(11, "Reading First Steps", "READING", "A2"),
+        ],
+        "constraints": {"maxItems": 3, "allowedCourseIds": [10, 11]},
+        "evidenceSource": "PLACEMENT",
+        "writingStatus": "NOT_ASSESSED",
+        "skillProfiles": [
+            {
+                "skill": "GRAMMAR",
+                "indicativeBand": "A2",
+                "confidence": "LOW",
+                "correctCount": 12,
+                "totalCount": 18,
+                "weakKnowledgePoints": ["present simple"],
+                "cells": _skill_cells("GRAMMAR"),
+            },
+            {
+                "skill": "READING",
+                "indicativeBand": "B1",
+                "confidence": "MEDIUM",
+                "correctCount": 14,
+                "totalCount": 18,
+                "weakKnowledgePoints": [],
+                "cells": _skill_cells("READING"),
+            },
+        ],
+    }
+
+
+def _history_only_course_payload():
+    payload = _course_recommendation_payload()
+    payload["student"] = {"correlationId": "6f1c0d1e-2a3b-4c5d-8e9f-0a1b2c3d4e5f", "level": None}
+    payload["assessmentSummary"] = None
+    payload["skillProfiles"] = []
+    payload["evidenceSource"] = "LEARNING_HISTORY"
+    payload["learningHistory"] = {
+        "recentCourseIds": [1],
+        "recentLessonTitles": ["Present simple"],
+        "weaknesses": ["present simple"],
+        "recentCourses": [{"courseId": 1, "title": "Completed Grammar", "level": "A1"}],
+    }
+    return payload
+
+
+def _post_without_prompt(client, monkeypatch, payload):
+    def fail_prompt(_payload):
+        raise AssertionError("prompt should not be built for an invalid course request")
+
+    monkeypatch.setattr("app.build_course_recommendation_prompt", fail_prompt)
+    return client.post("/course-recommendations/generate", json=payload)
+
+
+def test_course_recommendation_accepts_full_placement_evidence(client, monkeypatch):
+    _mock_llm_text(
+        monkeypatch,
+        json.dumps(
+            {
+                "weaknesses": ["present simple"],
+                "recommendations": [{"courseId": 10, "score": 0.94, "reason": "Grammar fit"}],
+            }
+        ),
+        "course_recommendation",
+    )
+
+    response = client.post("/course-recommendations/generate", json=_course_recommendation_payload())
+
+    assert response.status_code == 200
+    assert response.get_json() == {
+        "weaknesses": ["present simple"],
+        "recommendations": [{"courseId": 10, "score": 0.94, "reason": "Grammar fit"}],
+    }
+
+
+def test_course_recommendation_accepts_history_only_evidence(client, monkeypatch):
+    def assert_prompt(prompt):
+        assert '"evidenceSource": "LEARNING_HISTORY"' in prompt
+
+    _mock_llm_text(
+        monkeypatch,
+        json.dumps(
+            {
+                "weaknesses": ["present simple"],
+                "recommendations": [{"courseId": 10, "score": 0.8, "reason": "History fit"}],
+            }
+        ),
+        "course_recommendation",
+        assert_prompt,
+    )
+
+    response = client.post("/course-recommendations/generate", json=_history_only_course_payload())
+
+    assert response.status_code == 200
+    assert response.get_json()["recommendations"] == [
+        {"courseId": 10, "score": 0.8, "reason": "History fit"}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected_error"),
+    [
+        (lambda payload: payload.pop("evidenceSource"), "evidenceSource"),
+        (lambda payload: payload.update(evidenceSource="GUESS"), "evidenceSource"),
+        (lambda payload: payload.pop("writingStatus"), "writingStatus"),
+        (lambda payload: payload.update(writingStatus="B1"), "writingStatus"),
+        (lambda payload: payload["student"].pop("correlationId"), "correlationId"),
+        (lambda payload: payload["student"].update(correlationId="   "), "correlationId"),
+        (lambda payload: payload["student"].update(email="student@example.com"), "student"),
+        (lambda payload: payload.update(studentId=42), "studentId"),
+        (lambda payload: payload["constraints"].update(allowedCourseIds=[10, 99]), "allowedCourseIds"),
+        (lambda payload: payload["constraints"].update(allowedCourseIds=[10, 10]), "allowedCourseIds"),
+        (lambda payload: payload["constraints"].update(allowedCourseIds=["10"]), "allowedCourseIds"),
+        (lambda payload: payload["candidateCourses"].append(_course_candidate(10)), "candidateCourses"),
+        (
+            lambda payload: payload["skillProfiles"][0]["cells"][0].update(answeredCount=99),
+            "skillProfiles",
+        ),
+        (
+            lambda payload: payload["skillProfiles"][0]["cells"][0].update(cefrLevel="Z9"),
+            "skillProfiles",
+        ),
+    ],
+)
+def test_course_recommendation_rejects_invalid_evidence_contract(client, monkeypatch, mutate, expected_error):
+    payload = _course_recommendation_payload()
+    mutate(payload)
+
+    response = _post_without_prompt(client, monkeypatch, payload)
+
+    assert response.status_code == 400
+    assert expected_error in response.get_json()["error"]
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected_error"),
+    [
+        (
+            lambda payload: payload.update(assessmentSummary={"assessmentId": 3}),
+            "LEARNING_HISTORY",
+        ),
+        (lambda payload: payload.update(skillProfiles=[]), None),
+        (
+            lambda payload: payload["student"].update(level="A2"),
+            "LEARNING_HISTORY",
+        ),
+    ],
+)
+def test_course_recommendation_rejects_fabricated_history_placement_evidence(
+    client, monkeypatch, mutate, expected_error
+):
+    payload = _history_only_course_payload()
+    mutate(payload)
+
+    if expected_error is None:
+        _mock_llm_text(
+            monkeypatch,
+            json.dumps({"weaknesses": [], "recommendations": []}),
+            "course_recommendation",
+        )
+        response = client.post("/course-recommendations/generate", json=payload)
+        assert response.status_code == 200
+        assert response.get_json() == {"weaknesses": [], "recommendations": []}
+        return
+
+    response = _post_without_prompt(client, monkeypatch, payload)
+
+    assert response.status_code == 400
+    assert expected_error in response.get_json()["error"]
+
+
+def test_course_recommendation_rejects_non_empty_history_skill_profiles(client, monkeypatch):
+    payload = _history_only_course_payload()
+    payload["skillProfiles"] = _course_recommendation_payload()["skillProfiles"]
+
+    response = _post_without_prompt(client, monkeypatch, payload)
+
+    assert response.status_code == 400
+    assert "LEARNING_HISTORY" in response.get_json()["error"]
+
+
+def test_course_recommendation_allows_zero_recommendations(client, monkeypatch):
+    _mock_llm_text(
+        monkeypatch,
+        json.dumps({"weaknesses": ["present simple"], "recommendations": []}),
+        "course_recommendation",
+    )
+
+    response = client.post("/course-recommendations/generate", json=_course_recommendation_payload())
+
+    assert response.status_code == 200
+    assert response.get_json() == {"weaknesses": ["present simple"], "recommendations": []}
+
+
+def test_course_recommendation_drops_all_invalid_recommendations_without_error(client, monkeypatch):
+    _mock_llm_text(
+        monkeypatch,
+        json.dumps(
+            {
+                "weaknesses": ["present simple"],
+                "recommendations": [
+                    {"courseId": 99, "score": 0.9, "reason": "Not a candidate"},
+                    {"courseId": 10, "score": 2, "reason": "Out of range"},
+                    {"courseId": 10, "score": 0.5, "reason": "   "},
+                ],
+            }
+        ),
+        "course_recommendation",
+    )
+
+    response = client.post("/course-recommendations/generate", json=_course_recommendation_payload())
+
+    assert response.status_code == 200
+    assert response.get_json() == {"weaknesses": ["present simple"], "recommendations": []}
+
+
+def test_course_recommendation_requires_integer_ids_and_filters_writing_claims(client, monkeypatch):
+    _mock_llm_text(
+        monkeypatch,
+        json.dumps(
+            {
+                "weaknesses": ["Writing accuracy", "present simple", 5, "   "],
+                "recommendations": [
+                    {"courseId": 10.0, "score": 0.9, "reason": "Float id"},
+                    {"courseId": "11", "score": 0.9, "reason": "String id"},
+                    {"courseId": 11, "score": 0.85, "reason": "Reading fit"},
+                    {"courseId": 11, "score": 0.7, "reason": "Duplicate"},
+                    {"courseId": 10, "score": 1.5, "reason": "Out of range"},
+                ],
+            }
+        ),
+        "course_recommendation",
+    )
+
+    response = client.post("/course-recommendations/generate", json=_course_recommendation_payload())
+
+    assert response.status_code == 200
+    assert response.get_json() == {
+        "weaknesses": ["present simple"],
+        "recommendations": [{"courseId": 11, "score": 0.85, "reason": "Reading fit"}],
+    }
+
+
+def test_course_recommendation_filters_all_writing_claim_word_forms(client, monkeypatch):
+    _mock_llm_text(
+        monkeypatch,
+        json.dumps(
+            {
+                "weaknesses": [
+                    "writes clearly",
+                    "wrote weak conclusions",
+                    "written accuracy",
+                    "has a good writer",
+                    "writing control",
+                    "present simple",
+                ],
+                "recommendations": [{"courseId": 10, "score": 0.9, "reason": "Grammar fit"}],
+            }
+        ),
+        "course_recommendation",
+    )
+
+    response = client.post("/course-recommendations/generate", json=_course_recommendation_payload())
+
+    assert response.status_code == 200
+    assert response.get_json()["weaknesses"] == ["present simple"]
+
+
+def test_course_recommendation_prompt_forbids_inventing_levels_and_weaknesses():
+    prompt = ai_app.build_course_recommendation_prompt(_course_recommendation_payload())
+
+    assert '"courseId": 123' in prompt
+    assert "courseId must be a number from constraints.allowedCourseIds" in prompt
+    assert "Do not return courseId as a string" in prompt
+    assert "Return multiple courses when multiple weaknesses map to different courses" in prompt
+    assert "Do not include markdown, commentary, or extra keys" in prompt
+    assert "skillLevels" in prompt
+    assert "skills" in prompt
+    assert "answeredCount" in prompt
+    assert "not a weakness" in prompt
+    assert "Do not invent" in prompt
+    assert "NOT_ASSESSED" in prompt
+    assert "Writing" in prompt
+    assert "LEARNING_HISTORY" in prompt
+    assert "empty recommendations array" in prompt
