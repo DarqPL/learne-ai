@@ -32,6 +32,23 @@ MAX_AI_TUTOR_RECENT_MESSAGES = 10
 MAX_COURSE_CONTENT_QUESTIONS = 25
 MAX_KNOWLEDGE_POINT_LENGTH = 64
 MAX_COURSE_CONTENT_OPTIONS = 8
+COURSE_RECOMMENDATION_EVIDENCE_SOURCES = {"PLACEMENT", "LEARNING_HISTORY"}
+COURSE_RECOMMENDATION_WRITING_NOT_ASSESSED = "NOT_ASSESSED"
+PLACEMENT_SKILLS = {"VOCABULARY", "GRAMMAR", "READING", "LISTENING"}
+CEFR_LEVELS = {"A1", "A2", "B1", "B2", "C1", "C2"}
+MAX_SKILL_PROFILES = 4
+MAX_SKILL_PROFILE_CELLS = 6
+MAX_SKILL_STATS = 8
+MAX_HISTORY_ITEMS = 20
+MAX_CANDIDATE_SKILLS = 10
+MAX_CANDIDATE_SKILL_LEVELS = 24
+MAX_CANDIDATE_TOPICS = 20
+MAX_CANDIDATE_KNOWLEDGE_POINTS = 50
+MAX_WEAKNESS_LABEL_LENGTH = 200
+MAX_RECOMMENDATION_REASON_LENGTH = 500
+MAX_CORRELATION_ID_LENGTH = 128
+MAX_WEAKNESS_LABELS = 10
+COURSE_WRITING_CLAIM_PATTERN = re.compile(r"\b(?:writ(?:e|es|er|ers|ing|ings|ten)|wrote)\b", re.IGNORECASE)
 COURSE_CONTENT_COURSE_TYPES = {"COMPREHENSIVE", "GRAMMAR", "VOCABULARY", "LISTENING", "SPEAKING", "READING", "WRITING", "PRONUNCIATION"}
 COURSE_CONTENT_SKILL_TYPES = {"READING", "LISTENING", "SPEAKING", "WRITING", "GRAMMAR", "VOCABULARY", "PRONUNCIATION"}
 COURSE_CONTENT_QUESTION_TYPES = {
@@ -97,7 +114,7 @@ Input:
 
 
 def build_course_recommendation_prompt(payload):
-    return f"""You are an AI tutor recommending courses from placement test results.
+    return f"""You are an AI tutor ranking approved English courses for a learner.
 
 Return only valid JSON with this shape:
 {{
@@ -107,10 +124,23 @@ Return only valid JSON with this shape:
   ]
 }}
 
-Rules:
+Evidence rules:
+- Use only the evidence in the input. Do not invent CEFR levels, proficiency bands, weaknesses, or course coverage.
+- Candidate skillLevels pair an approved skill with a measured CEFR level; match on skillLevels first. Fall back to skills only when no level matters or no level is stated.
+- skillProfiles carry per-skill, per-level cells. A cell with answeredCount equal to 0 was not demonstrated; it is not a weakness. A demonstrated gap requires answeredCount greater than correctCount. Never treat skipped items as weaknesses.
+- A skill or level that was not measured is not a weakness. Say nothing about it instead.
+- writingStatus is NOT_ASSESSED. Never claim Writing proficiency, a Writing CEFR band, or a Writing weakness, and never recommend a Writing course because of a measured Writing gap.
+- When evidenceSource is LEARNING_HISTORY, there is no placement result. Do not state or imply a placement band, placement score, or placement weakness.
+- weaknesses must be short labels supported by the supplied skillStats, skillProfiles, or learningHistory. Return an empty weaknesses array when the evidence supports none.
+
+Ranking rules:
 - courseId must be a number from constraints.allowedCourseIds. Do not return courseId as a string.
+- Do not return any course that is not listed in constraints.allowedCourseIds and candidateCourses.
+- Return at most constraints.maxItems recommendations, ordered best fit first.
 - score must be a number from 0 to 1.
 - Return multiple courses when multiple weaknesses map to different courses.
+- Return an empty recommendations array when no candidate fits; never invent a course.
+- reason must be short, specific, and grounded in the supplied evidence and candidate coverage.
 - Do not include markdown, commentary, or extra keys.
 
 Input:
@@ -474,23 +504,275 @@ def _validate_payload(payload):
     return None
 
 
+COURSE_RECOMMENDATION_TOP_LEVEL_FIELDS = {
+    "student",
+    "assessmentSummary",
+    "skillStats",
+    "learningHistory",
+    "candidateCourses",
+    "constraints",
+    "evidenceSource",
+    "writingStatus",
+    "skillProfiles",
+}
+COURSE_CANDIDATE_FIELDS = {
+    "courseId",
+    "title",
+    "name",
+    "type",
+    "level",
+    "description",
+    "teacherName",
+    "enrolled",
+    "skills",
+    "skillLevels",
+    "topics",
+    "knowledgePoints",
+}
+
+
 def _validate_course_payload(payload):
     if not isinstance(payload, dict):
         return "Request body must be a JSON object"
 
-    candidate_courses = payload.get("candidateCourses")
-    if not isinstance(candidate_courses, list):
-        return "candidateCourses must be an array"
-    if not candidate_courses:
-        return "candidateCourses must be a non-empty array"
-    if len(candidate_courses) > MAX_CANDIDATE_COURSES:
-        return "candidateCourses must contain at most 100 items"
+    missing_fields = sorted(COURSE_RECOMMENDATION_TOP_LEVEL_FIELDS - set(payload))
+    if missing_fields:
+        return f"Request is missing required fields: {', '.join(missing_fields)}"
+    extra_fields = sorted(set(payload) - COURSE_RECOMMENDATION_TOP_LEVEL_FIELDS)
+    if extra_fields:
+        return f"Request contains unsupported fields: {', '.join(extra_fields)}"
 
-    constraints = payload.get("constraints")
+    error = _validate_course_student(payload["student"])
+    if error:
+        return error
+
+    evidence_source = payload["evidenceSource"]
+    if not isinstance(evidence_source, str) or evidence_source not in COURSE_RECOMMENDATION_EVIDENCE_SOURCES:
+        return "evidenceSource must be PLACEMENT or LEARNING_HISTORY"
+    if payload["writingStatus"] != COURSE_RECOMMENDATION_WRITING_NOT_ASSESSED:
+        return "writingStatus must be NOT_ASSESSED"
+
+    error = _validate_course_learning_history(payload["learningHistory"])
+    if error:
+        return error
+    error = _validate_skill_stats(payload["skillStats"])
+    if error:
+        return error
+
+    candidate_ids, error = _validate_candidate_courses(payload["candidateCourses"])
+    if error:
+        return error
+    error = _validate_course_constraints(payload["constraints"], candidate_ids)
+    if error:
+        return error
+
+    profiles = payload["skillProfiles"]
+    if not isinstance(profiles, list):
+        return "skillProfiles must be an array"
+    if len(profiles) > MAX_SKILL_PROFILES:
+        return "skillProfiles must contain at most 4 items"
+
+    if evidence_source == "LEARNING_HISTORY":
+        if payload["assessmentSummary"] is not None:
+            return "LEARNING_HISTORY requests must not include assessmentSummary"
+        if payload["student"].get("level") is not None:
+            return "LEARNING_HISTORY requests must not include student.level"
+        if profiles:
+            return "LEARNING_HISTORY requests must not include skillProfiles"
+        return None
+
+    summary = payload["assessmentSummary"]
+    if not isinstance(summary, dict):
+        return "assessmentSummary must be an object for placement evidence"
+    error = _validate_assessment_summary(summary)
+    if error:
+        return error
+
+    return _validate_skill_profiles(profiles)
+
+
+def _validate_course_student(student):
+    if not isinstance(student, dict):
+        return "student must be an object"
+    if set(student) != {"correlationId", "level"}:
+        return "student must contain only correlationId and level"
+    correlation_id = student["correlationId"]
+    if (
+        not isinstance(correlation_id, str)
+        or not correlation_id.strip()
+        or len(correlation_id.strip()) > MAX_CORRELATION_ID_LENGTH
+    ):
+        return "student.correlationId must be a non-empty string"
+    level = student["level"]
+    if level is not None and (not isinstance(level, str) or not level.strip()):
+        return "student.level must be a non-empty string or null"
+    return None
+
+
+def _validate_assessment_summary(summary):
+    if set(summary) != {"assessmentId", "level", "scorePercent", "completedAt", "totalCorrect", "totalItems"}:
+        return "assessmentSummary contains extra or missing fields"
+    if not _is_positive_int(summary["assessmentId"]):
+        return "assessmentSummary.assessmentId must be a positive integer"
+    if summary["level"] is not None and not isinstance(summary["level"], str):
+        return "assessmentSummary.level must be a string or null"
+    score_percent = summary["scorePercent"]
+    if score_percent is not None and (not _is_int(score_percent) or not 0 <= score_percent <= 100):
+        return "assessmentSummary.scorePercent must be an integer from 0 to 100 or null"
+    if summary["completedAt"] is not None and not isinstance(summary["completedAt"], str):
+        return "assessmentSummary.completedAt must be a string or null"
+    total_correct = summary["totalCorrect"]
+    total_items = summary["totalItems"]
+    if total_correct is not None and (not _is_int(total_correct) or total_correct < 0):
+        return "assessmentSummary.totalCorrect must be a non-negative integer or null"
+    if total_items is not None and (not _is_int(total_items) or total_items < 0):
+        return "assessmentSummary.totalItems must be a non-negative integer or null"
+    if total_correct is not None and total_items is not None and total_correct > total_items:
+        return "assessmentSummary.totalCorrect must not exceed totalItems"
+    return None
+
+
+def _validate_skill_stats(skill_stats):
+    if not isinstance(skill_stats, list):
+        return "skillStats must be an array"
+    if len(skill_stats) > MAX_SKILL_STATS:
+        return "skillStats must contain at most 8 items"
+    for stat in skill_stats:
+        if not isinstance(stat, dict) or set(stat) != {
+            "skill", "scorePercent", "attempts", "weakKnowledgePoints", "correctCount", "totalCount",
+        }:
+            return "skillStats contains an item with extra or missing fields"
+        skill = stat["skill"]
+        if not isinstance(skill, str) or skill not in COURSE_CONTENT_SKILL_TYPES:
+            return "skillStats contains an unsupported skill"
+        score_percent = stat["scorePercent"]
+        if score_percent is not None and (not _is_int(score_percent) or not 0 <= score_percent <= 100):
+            return "skillStats contains an invalid scorePercent"
+        attempts = stat["attempts"]
+        if attempts is not None and (not _is_int(attempts) or attempts < 0):
+            return "skillStats contains an invalid attempts count"
+        error = _validate_string_list(
+            stat["weakKnowledgePoints"], "skillStats weakKnowledgePoints", MAX_HISTORY_ITEMS
+        )
+        if error:
+            return error
+        correct_count = stat["correctCount"]
+        total_count = stat["totalCount"]
+        if correct_count is not None and (not _is_int(correct_count) or correct_count < 0):
+            return "skillStats contains an invalid correctCount"
+        if total_count is not None and (not _is_int(total_count) or total_count < 0):
+            return "skillStats contains an invalid totalCount"
+        if correct_count is not None and total_count is not None and correct_count > total_count:
+            return "skillStats correctCount must not exceed totalCount"
+    return None
+
+
+def _validate_course_learning_history(history):
+    if not isinstance(history, dict):
+        return "learningHistory must be an object"
+    if set(history) != {"recentCourseIds", "recentLessonTitles", "weaknesses", "recentCourses"}:
+        return "learningHistory contains extra or missing fields"
+
+    recent_course_ids = history["recentCourseIds"]
+    if not isinstance(recent_course_ids, list) or len(recent_course_ids) > MAX_HISTORY_ITEMS:
+        return "learningHistory.recentCourseIds must be an array with at most 20 items"
+    if any(not _is_positive_int(course_id) for course_id in recent_course_ids):
+        return "learningHistory.recentCourseIds must contain only positive integers"
+    if len(set(recent_course_ids)) != len(recent_course_ids):
+        return "learningHistory.recentCourseIds must not contain duplicates"
+
+    error = _validate_string_list(
+        history["recentLessonTitles"], "learningHistory.recentLessonTitles", MAX_HISTORY_ITEMS
+    )
+    if error:
+        return error
+    error = _validate_string_list(history["weaknesses"], "learningHistory.weaknesses", MAX_HISTORY_ITEMS)
+    if error:
+        return error
+
+    recent_courses = history["recentCourses"]
+    if not isinstance(recent_courses, list) or len(recent_courses) > MAX_HISTORY_ITEMS:
+        return "learningHistory.recentCourses must be an array with at most 20 items"
+    for course in recent_courses:
+        if not isinstance(course, dict) or set(course) != {"courseId", "title", "level"}:
+            return "learningHistory.recentCourses contains an item with extra or missing fields"
+        if not _is_positive_int(course["courseId"]):
+            return "learningHistory.recentCourses contains an invalid courseId"
+        if not isinstance(course["title"], str):
+            return "learningHistory.recentCourses contains an invalid title"
+        if course["level"] is not None and not isinstance(course["level"], str):
+            return "learningHistory.recentCourses contains an invalid level"
+    return None
+
+
+def _validate_candidate_courses(candidate_courses):
+    if not isinstance(candidate_courses, list):
+        return None, "candidateCourses must be an array"
+    if not candidate_courses:
+        return None, "candidateCourses must be a non-empty array"
+    if len(candidate_courses) > MAX_CANDIDATE_COURSES:
+        return None, "candidateCourses must contain at most 100 items"
+
+    candidate_ids = set()
+    for candidate in candidate_courses:
+        if not isinstance(candidate, dict) or set(candidate) != COURSE_CANDIDATE_FIELDS:
+            return None, "candidateCourses contains an item with extra or missing fields"
+        course_id = candidate["courseId"]
+        if not _is_positive_int(course_id):
+            return None, "candidateCourses contains an invalid courseId"
+        if course_id in candidate_ids:
+            return None, "candidateCourses must contain unique courseId values"
+        candidate_ids.add(course_id)
+
+        if not isinstance(candidate["title"], str) or not candidate["title"].strip():
+            return None, "candidateCourses contains an invalid title"
+        if not isinstance(candidate["name"], str) or not candidate["name"].strip():
+            return None, "candidateCourses contains an invalid name"
+        for field in ("type", "level", "description", "teacherName"):
+            if candidate[field] is not None and not isinstance(candidate[field], str):
+                return None, f"candidateCourses contains an invalid {field}"
+        if not isinstance(candidate["enrolled"], bool):
+            return None, "candidateCourses contains an invalid enrolled flag"
+
+        skills = candidate["skills"]
+        if not isinstance(skills, list) or len(skills) > MAX_CANDIDATE_SKILLS:
+            return None, "candidateCourses contains an invalid skills list"
+        if any(not isinstance(skill, str) or skill not in COURSE_CONTENT_SKILL_TYPES for skill in skills):
+            return None, "candidateCourses contains an unsupported skill"
+
+        skill_levels = candidate["skillLevels"]
+        if not isinstance(skill_levels, list) or len(skill_levels) > MAX_CANDIDATE_SKILL_LEVELS:
+            return None, "candidateCourses contains an invalid skillLevels list"
+        for skill_level in skill_levels:
+            if not isinstance(skill_level, dict) or set(skill_level) != {"skill", "cefrLevel"}:
+                return None, "candidateCourses contains an invalid skillLevel"
+            if (
+                not isinstance(skill_level["skill"], str)
+                or skill_level["skill"] not in COURSE_CONTENT_SKILL_TYPES
+                or not isinstance(skill_level["cefrLevel"], str)
+                or skill_level["cefrLevel"] not in CEFR_LEVELS
+            ):
+                return None, "candidateCourses contains an invalid skillLevel"
+
+        for field, limit in (("topics", MAX_CANDIDATE_TOPICS), ("knowledgePoints", MAX_CANDIDATE_KNOWLEDGE_POINTS)):
+            error = _validate_string_list(candidate[field], f"candidateCourses {field}", limit)
+            if error:
+                return None, error
+
+    return candidate_ids, None
+
+
+def _validate_course_constraints(constraints, candidate_ids):
     if not isinstance(constraints, dict):
         return "constraints must be an object"
+    if set(constraints) != {"maxItems", "allowedCourseIds"}:
+        return "constraints contains extra or missing fields"
 
-    allowed_course_ids = constraints.get("allowedCourseIds")
+    max_items = constraints["maxItems"]
+    if max_items is not None and (not _is_int(max_items) or max_items < 1 or max_items > MAX_CANDIDATE_COURSES):
+        return "constraints.maxItems must be an integer from 1 to 100"
+
+    allowed_course_ids = constraints["allowedCourseIds"]
     if not isinstance(allowed_course_ids, list):
         return "constraints.allowedCourseIds must be an array"
     if not allowed_course_ids:
@@ -499,7 +781,71 @@ def _validate_course_payload(payload):
         return "constraints.allowedCourseIds must contain at most 100 items"
     if any(not _is_positive_int(course_id) for course_id in allowed_course_ids):
         return "constraints.allowedCourseIds must contain only positive integers"
+    if len(set(allowed_course_ids)) != len(allowed_course_ids):
+        return "constraints.allowedCourseIds must not contain duplicates"
+    if any(course_id not in candidate_ids for course_id in allowed_course_ids):
+        return "constraints.allowedCourseIds must correspond to submitted candidateCourses"
+    return None
 
+
+def _validate_skill_profiles(profiles):
+    for profile in profiles:
+        if not isinstance(profile, dict) or set(profile) != {
+            "skill", "indicativeBand", "confidence", "correctCount", "totalCount",
+            "weakKnowledgePoints", "cells",
+        }:
+            return "skillProfiles contains an item with extra or missing fields"
+        if not isinstance(profile["skill"], str) or profile["skill"] not in PLACEMENT_SKILLS:
+            return "skillProfiles contains an unsupported skill"
+        if not isinstance(profile["indicativeBand"], str) or not profile["indicativeBand"].strip():
+            return "skillProfiles contains an invalid indicativeBand"
+        if not isinstance(profile["confidence"], str) or not profile["confidence"].strip():
+            return "skillProfiles contains an invalid confidence"
+        correct_count = profile["correctCount"]
+        total_count = profile["totalCount"]
+        if not _is_int(correct_count) or correct_count < 0:
+            return "skillProfiles contains an invalid correctCount"
+        if not _is_int(total_count) or total_count < 0 or correct_count > total_count:
+            return "skillProfiles contains an invalid totalCount"
+        error = _validate_string_list(
+            profile["weakKnowledgePoints"], "skillProfiles weakKnowledgePoints", MAX_HISTORY_ITEMS
+        )
+        if error:
+            return error
+
+        cells = profile["cells"]
+        if not isinstance(cells, list) or not 1 <= len(cells) <= MAX_SKILL_PROFILE_CELLS:
+            return "skillProfiles contains an invalid cells list"
+        for cell in cells:
+            if not isinstance(cell, dict) or set(cell) != {
+                "skill", "cefrLevel", "correctCount", "totalCount", "passed", "answeredCount",
+            }:
+                return "skillProfiles contains a cell with extra or missing fields"
+            if (
+                cell["skill"] != profile["skill"]
+                or not isinstance(cell["cefrLevel"], str)
+                or cell["cefrLevel"] not in CEFR_LEVELS
+            ):
+                return "skillProfiles contains an invalid cell skill or cefrLevel"
+            cell_correct = cell["correctCount"]
+            cell_total = cell["totalCount"]
+            answered = cell["answeredCount"]
+            if not _is_int(cell_correct) or cell_correct < 0:
+                return "skillProfiles contains an invalid cell correctCount"
+            if not _is_int(cell_total) or cell_total < 0 or cell_correct > cell_total:
+                return "skillProfiles contains an invalid cell totalCount"
+            if not _is_int(answered) or answered < 0 or answered > cell_total or cell_correct > answered:
+                return "skillProfiles contains an invalid cell answeredCount"
+            if not isinstance(cell["passed"], bool):
+                return "skillProfiles contains an invalid cell passed flag"
+    return None
+
+
+def _validate_string_list(value, label, limit):
+    if not isinstance(value, list) or len(value) > limit:
+        return f"{label} must be an array with at most {limit} items"
+    if any(not isinstance(item, str) for item in value):
+        return f"{label} must contain only strings"
     return None
 
 
@@ -760,7 +1106,7 @@ def _filter_course_recommendations(parsed, allowed_course_ids):
         reason = item.get("reason")
         if (
             isinstance(course_id, bool)
-            or not isinstance(course_id, (int, float))
+            or not isinstance(course_id, int)
             or course_id not in allowed
             or course_id in seen
             or isinstance(score, bool)
@@ -777,16 +1123,31 @@ def _filter_course_recommendations(parsed, allowed_course_ids):
             {
                 "courseId": course_id,
                 "score": score,
-                "reason": reason.strip(),
+                "reason": reason.strip()[:MAX_RECOMMENDATION_REASON_LENGTH],
             }
         )
 
     weaknesses = parsed.get("weaknesses", [])
     if not isinstance(weaknesses, list):
         weaknesses = []
+    weakness_labels = []
+    for weakness in weaknesses:
+        if not isinstance(weakness, str):
+            continue
+        label = weakness.strip()
+        if (
+            not label
+            or len(label) > MAX_WEAKNESS_LABEL_LENGTH
+            or COURSE_WRITING_CLAIM_PATTERN.search(label)
+            or label in weakness_labels
+        ):
+            continue
+        weakness_labels.append(label)
+        if len(weakness_labels) >= MAX_WEAKNESS_LABELS:
+            break
 
     return {
-        "weaknesses": [weakness for weakness in weaknesses if isinstance(weakness, str)],
+        "weaknesses": weakness_labels,
         "recommendations": recommendations,
     }
 
@@ -963,10 +1324,9 @@ def create_app():
         def validate_course_recommendations(parsed):
             if not isinstance(parsed, dict) or not isinstance(parsed.get("recommendations"), list):
                 raise LlmGenerationError("LLM returned invalid response shape")
-            course_recommendations = _filter_course_recommendations(parsed, payload["constraints"]["allowedCourseIds"])
-            if not course_recommendations["recommendations"]:
-                raise LlmGenerationError("LLM returned no valid recommendations")
-            return course_recommendations
+            # Zero valid recommendations is a valid ordering result. Task 7 maps it to
+            # no-match guidance; this service never invents a course.
+            return _filter_course_recommendations(parsed, payload["constraints"]["allowedCourseIds"])
 
         try:
             course_recommendations = generate_valid_llm_result(
